@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pathology Report Parser</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Space+Grotesk:wght@500;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="{{ url_for('static', path='/styles.css') }}" />
+  </head>
+  <body>
+    <main class="shell">
+      <section class="hero-card">
+        <div class="hero-copy">
+          <p class="eyebrow">Intern Assignment Dashboard</p>
+          <h1>PDF Parser</h1>
+          <p class="lede">
+            Upload a pathology report PDF and extract the required lab values using PDF text
+            extraction, parameter name matching, unit normalization, and structured JSON output
+            for the <code>POST /parse-report</code> API.
+          </p>
+          <div class="hero-badges">
+            <span>Single REST endpoint</span>
+            <span>10 required parameters</span>
+            <span>Indian + global lab naming variations</span>
+          </div>
+        </div>
+        <form
+          id="upload-form"
+          class="upload-panel"
+          action="/parse-report/view"
+          method="post"
+          enctype="multipart/form-data"
+        >
+          <div class="panel-header">
+            <p class="eyebrow">Upload PDF</p>
+            <h2>Test the parser</h2>
+          </div>
+          <label class="dropzone" for="file-input">
+            <span class="drop-title">Choose a pathology report PDF</span>
+            <span class="drop-subtitle">Supports regular text PDFs and scanned lab reports</span>
+            <input id="file-input" type="file" name="file" accept="application/pdf" required />
+          </label>
+          <div id="file-status" class="file-status" aria-live="polite">
+            <span class="status-dot"></span>
+            <span id="file-status-text">No PDF selected yet</span>
+          </div>
+          <button type="submit">Run Extraction</button>
+        </form>
+      </section>
+
+      <section class="overview-grid">
+        <article class="info-card info-card-accent">
+          <p class="eyebrow">Endpoint</p>
+          <h3><code>POST /parse-report</code></h3>
+          <p>Accepts <code>multipart/form-data</code> with <code>file=&lt;pdf_file&gt;</code>.</p>
+        </article>
+        <article class="info-card">
+          <p class="eyebrow">Output</p>
+          <h3>Normalized JSON</h3>
+          <p>Returns extracted values, confidence, and unrecognised lines.</p>
+        </article>
+        <article class="info-card">
+          <p class="eyebrow">Parser Goal</p>
+          <h3>Messy real-world reports</h3>
+          <p>Handles aliases, abbreviations, and unit variations across labs.</p>
+        </article>
+      </section>
+    </main>
+
+    <div id="toast" class="toast {% if error %}toast-visible toast-error{% endif %}" aria-live="polite">
+      <strong id="toast-title">{% if error %}Upload failed{% else %}Ready{% endif %}</strong>
+      <p id="toast-message">
+        {% if error %}
+        {{ error }}
+        {% else %}
+        Select a pathology PDF and run extraction.
+        {% endif %}
+      </p>
+    </div>
+
+    <div id="loading-overlay" class="loading-overlay" hidden>
+      <div class="loading-card" role="status" aria-live="assertive">
+        <div class="spinner"></div>
+        <h2>Running extraction...</h2>
+        <p id="loading-stage-text">
+          Uploading PDF, extracting text, normalizing values, and preparing the results page.
+        </p>
+        <div class="loading-stage-panel">
+          <p class="loading-stage-label">Live parser stages</p>
+          <ul id="loading-stage-list" class="loading-stage-list">
+            <li class="current">Waiting to start...</li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      const form = document.getElementById("upload-form");
+      const fileInput = document.getElementById("file-input");
+      const fileStatus = document.getElementById("file-status");
+      const fileStatusText = document.getElementById("file-status-text");
+      const toast = document.getElementById("toast");
+      const toastTitle = document.getElementById("toast-title");
+      const toastMessage = document.getElementById("toast-message");
+      const loadingOverlay = document.getElementById("loading-overlay");
+      const loadingStageText = document.getElementById("loading-stage-text");
+      const loadingStageList = document.getElementById("loading-stage-list");
+      let activePollTimer = null;
+
+      const showToast = (title, message, variant = "info") => {
+        toastTitle.textContent = title;
+        toastMessage.textContent = message;
+        toast.classList.remove("toast-error", "toast-success");
+        if (variant === "error") {
+          toast.classList.add("toast-error");
+        } else if (variant === "success") {
+          toast.classList.add("toast-success");
+        }
+        toast.classList.add("toast-visible");
+      };
+
+      fileInput.addEventListener("change", () => {
+        const file = fileInput.files[0];
+        fileStatus.classList.remove("file-ready", "file-processing");
+
+        if (!file) {
+          fileStatusText.textContent = "No PDF selected yet";
+          showToast("Ready", "Select a pathology PDF and run extraction.");
+          return;
+        }
+
+        fileStatus.classList.add("file-ready");
+        fileStatusText.textContent = `${file.name} selected`;
+        showToast("PDF uploaded", `${file.name} is ready for extraction.`, "success");
+      });
+
+      const renderStages = (stages = []) => {
+        const uniqueStages = stages.length ? stages : ["Waiting to start..."];
+        loadingStageList.innerHTML = uniqueStages
+          .map((stage, index) => {
+            const className = index === uniqueStages.length - 1 ? "current" : "";
+            return `<li class="${className}">${stage}</li>`;
+          })
+          .join("");
+        loadingStageText.textContent = uniqueStages[uniqueStages.length - 1];
+      };
+
+      const stopPolling = () => {
+        if (activePollTimer) {
+          window.clearTimeout(activePollTimer);
+          activePollTimer = null;
+        }
+      };
+
+      const pollJobStatus = async (jobId) => {
+        try {
+          const response = await fetch(`/parse-report/jobs/${jobId}`, {
+            headers: { Accept: "application/json" },
+          });
+          const payload = await response.json();
+
+          if (!response.ok) {
+            throw new Error(payload.detail || "Could not load parser status.");
+          }
+
+          renderStages(payload.stages);
+
+          if (payload.status === "completed") {
+            stopPolling();
+            window.location.href = `/parse-report/results/${jobId}`;
+            return;
+          }
+
+          if (payload.status === "failed") {
+            stopPolling();
+            loadingOverlay.hidden = true;
+            fileStatus.classList.remove("file-processing");
+            fileStatusText.textContent = payload.error || "Parsing failed";
+            showToast("Extraction failed", payload.error || "The PDF could not be parsed.", "error");
+            return;
+          }
+
+          activePollTimer = window.setTimeout(() => pollJobStatus(jobId), 700);
+        } catch (error) {
+          stopPolling();
+          loadingOverlay.hidden = true;
+          fileStatus.classList.remove("file-processing");
+          fileStatusText.textContent = "Unable to fetch parser status";
+          showToast("Extraction failed", error.message, "error");
+        }
+      };
+
+      form.addEventListener("submit", async (event) => {
+        const file = fileInput.files[0];
+        if (!file) {
+          event.preventDefault();
+          fileStatus.classList.remove("file-ready", "file-processing");
+          fileStatusText.textContent = "No PDF selected yet";
+          showToast("Upload failed", "Please select a PDF before running extraction.", "error");
+          return;
+        }
+
+        event.preventDefault();
+        stopPolling();
+        fileStatus.classList.remove("file-ready");
+        fileStatus.classList.add("file-processing");
+        fileStatusText.textContent = `${file.name} uploading and processing...`;
+        renderStages(["Uploading PDF and starting extraction..."]);
+        showToast(
+          "Extraction started",
+          "The PDF is being processed. Results will open on the next page."
+        );
+        loadingOverlay.hidden = false;
+
+        try {
+          const formData = new FormData();
+          formData.append("file", file);
+
+          const response = await fetch("/parse-report/jobs", {
+            method: "POST",
+            body: formData,
+          });
+          const payload = await response.json();
+
+          if (!response.ok) {
+            throw new Error(payload.detail || "Could not start the parse job.");
+          }
+
+          renderStages([payload.stage]);
+          pollJobStatus(payload.job_id);
+        } catch (error) {
+          stopPolling();
+          loadingOverlay.hidden = true;
+          fileStatus.classList.remove("file-processing");
+          fileStatusText.textContent = "Upload failed";
+          showToast("Upload failed", error.message, "error");
+        }
+      });
+    </script>
+  </body>
+</html>
